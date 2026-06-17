@@ -1,0 +1,11 @@
+[project]
+name = "costrep-cli"
+version = "0.1.0"
+description = "Per-day and per-model token cost tables from a jsonl usage log."
+authors = [{ name = "Claire Brooks" }]
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+costrep = "costrep.cli:main"
