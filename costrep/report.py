@@ -3,10 +3,42 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
 PER_MILLION = 1_000_000.0
+
+SCHEMA = """
+CREATE TABLE usage (
+    day TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL
+);
+CREATE TABLE prices (
+    model TEXT PRIMARY KEY,
+    input_price REAL NOT NULL,
+    output_price REAL NOT NULL
+);
+"""
+
+AGGREGATE = """
+SELECT
+    u.day AS day,
+    u.model AS model,
+    SUM(u.input_tokens) AS input_tokens,
+    SUM(u.output_tokens) AS output_tokens,
+    SUM(u.input_tokens * COALESCE(p.input_price, 0) / ?) +
+    SUM(u.output_tokens * COALESCE(p.output_price, 0) / ?) AS cost,
+    MAX(CASE WHEN p.model IS NULL THEN 0 ELSE 1 END) AS priced
+FROM usage AS u
+LEFT JOIN prices AS p ON p.model = u.model
+GROUP BY u.day, u.model
+ORDER BY u.day, u.model
+"""
+
+HEADERS = ("day", "model", "input", "output", "cost")
 
 
 class UsageError(ValueError):
@@ -80,3 +112,55 @@ def load_prices(path):
             _price(entry.get("output", 0.0), model, "output"),
         )
     return prices
+
+
+def aggregate(records, prices, per_million=PER_MILLION):
+    if per_million <= 0:
+        raise UsageError("per_million must be positive")
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.executescript(SCHEMA)
+        conn.executemany(
+            "INSERT INTO usage VALUES (?, ?, ?, ?)",
+            [(r.day, r.model, r.input_tokens, r.output_tokens) for r in records],
+        )
+        conn.executemany(
+            "INSERT INTO prices VALUES (?, ?, ?)",
+            [(model, inp, out) for model, (inp, out) in prices.items()],
+        )
+        cursor = conn.execute(AGGREGATE, (per_million, per_million))
+        return [
+            {
+                "day": row["day"],
+                "model": row["model"],
+                "input_tokens": row["input_tokens"],
+                "output_tokens": row["output_tokens"],
+                "cost": round(row["cost"], 6),
+                "priced": bool(row["priced"]),
+            }
+            for row in cursor
+        ]
+    finally:
+        conn.close()
+
+
+def render_table(rows):
+    body = [
+        (
+            row["day"],
+            row["model"] + ("" if row["priced"] else " (unpriced)"),
+            str(row["input_tokens"]),
+            str(row["output_tokens"]),
+            f"${row['cost']:.4f}",
+        )
+        for row in rows
+    ]
+    widths = [len(header) for header in HEADERS]
+    for line in body:
+        widths = [max(width, len(cell)) for width, cell in zip(widths, line)]
+    out = ["  ".join(h.ljust(w) for h, w in zip(HEADERS, widths)).rstrip()]
+    out.extend("  ".join(cell.ljust(w) for cell, w in zip(line, widths)).rstrip() for line in body)
+    out.append("")
+    out.append(f"total cost: ${sum(row['cost'] for row in rows):.4f}")
+    return "\n".join(out)
